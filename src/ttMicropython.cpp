@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -338,10 +339,7 @@ bool TTMicropython::enterRawRepl()
 		}
 
 		/* Interrupt any running program: Ctrl-C twice */
-		const uint8_t ctrl_c[] = {0x03, 0x03};
-		serialWrite(ctrl_c, 2);
-		sleep_ms(100);  /* 100ms */
-		drainSerial();
+		interrupt();
 
 		/* Enter raw REPL: Ctrl-A */
 		const uint8_t ctrl_a = 0x01;
@@ -472,27 +470,30 @@ TTMicropython::ReplResult TTMicropython::execRaw(const std::string &code,
 bool TTMicropython::setupSramProgramming()
 {
 	/* Setup script: the iCE40 SPI slave configuration entry of Lattice
-	 * TN-02001 (iCE40 Programming and Configuration), bit-banged from
-	 * MicroPython on the TTDBv3 pins: sck GPIO6, mosi GPIO3, ss GPIO5,
-	 * CRESET_B GPIO1. The sequence and waits are:
+	 * TN-02001 (iCE40 Programming and Configuration), on the TTDBv3
+	 * pins: sck GPIO6, mosi GPIO3, ss GPIO5, CRESET_B GPIO1. The first
+	 * two are pins of the RP2350's SPI0, which sends everything at 2 MHz
+	 * (the iCE40 asks for 1 to 25 MHz). It is set up first, so that a
+	 * failure there leaves the running design alone. The sequence and
+	 * waits are:
 	 * 1. Drive CRESET_B and SS low, wait 15 ms (the datasheet asks for
 	 *    >= 200 ns)
 	 * 2. Release CRESET_B, wait 15 ms (the iCE40 needs >= 1200 us to
 	 *    clear its configuration memory)
-	 * 3. Drive SS high, wait 2 ms, send 8 clocks on SCK, wait 20 us
+	 * 3. Drive SS high, wait 2 ms, send 8 clocks on SCK
 	 * 4. Drive SS low, wait 2 ms; the bitstream follows (CPOL=0, CPHA=0,
 	 *    MSB first, SS stays low)
-	 * After the bitstream, finalizeSramProgramming() sends 100 clocks
-	 * (the datasheet asks for >= 49), releases SS and sends 10 more.
+	 * After the bitstream, finalizeSramProgramming() sends 104 clocks
+	 * (the datasheet asks for >= 49), releases SS and sends 16 more.
 	 */
 	std::string setup = R"(
-from machine import Pin
+from machine import Pin, SPI
 import time
 
 # TTDBv3 SPI programming pins, used directly:
 #   sck=6 (MNG03), mosi=3 (MNG00), ss=5 (MNG02), reset=1 (CTRL_SEL_nRST)
-sck = Pin(6, Pin.OUT, value=0)
-mosi = Pin(3, Pin.OUT, value=0)
+# No miso: SPI0's default for it is GPIO16, the project clock.
+spi = SPI(0, 2_000_000, sck=Pin(6), mosi=Pin(3), miso=None)
 ss = Pin(5, Pin.OUT, value=1)
 reset = Pin(1, Pin.OUT, value=1)
 
@@ -508,10 +509,7 @@ time.sleep_ms(15)
 # 8 dummy clocks with SS high (TN-02001)
 ss.value(1)
 time.sleep_ms(2)
-for _ in range(8):
-    sck.value(1)
-    sck.value(0)
-time.sleep_us(20)
+spi.write(bytes(1))
 # Pull SS low for bitstream transfer
 ss.value(0)
 time.sleep_ms(2)
@@ -533,44 +531,100 @@ print("SETUP_OK")
 	return true;
 }
 
-bool TTMicropython::sendBitstreamChunk(const uint8_t *data, size_t len)
+bool TTMicropython::waitFor(const std::string &what, std::string &raw,
+                            int timeout_ms)
 {
-	std::string b64 = base64_encode(data, len);
-
-	std::string code =
-		"import ubinascii\n"
-		"d = ubinascii.a2b_base64(b'" + b64 + "')\n"
-		"for byte in d:\n"
-		"    for i in range(7, -1, -1):\n"
-		"        mosi.value((byte >> i) & 1)\n"
-		"        sck.value(1)\n"
-		"        sck.value(0)\n"
-		"print('CHUNK_OK')\n";
-
-	ReplResult r = execRaw(code, 10000);
-	if (!r.ok || r.out.find("CHUNK_OK") == std::string::npos) {
-		printError("Bitstream chunk send failed");
-		if (!r.err.empty())
-			printError("Error: " + r.err);
-		return false;
+	const auto deadline = std::chrono::steady_clock::now() +
+	                      std::chrono::milliseconds(timeout_ms);
+	uint8_t buf[256];
+	while (what.empty() ? raw.empty() : raw.find(what) == std::string::npos) {
+		if (std::chrono::steady_clock::now() >= deadline)
+			return false;
+		int n = serialRead(buf, sizeof(buf), 50);
+		if (n < 0)
+			return false;
+		raw.append(reinterpret_cast<char *>(buf), n);
 	}
 	return true;
+}
+
+void TTMicropython::streamBitstream(const std::vector<uint8_t> &bitstream)
+{
+	/* One program reads the whole bitstream, so nothing is compiled per
+	 * chunk, and SPI0 shifts each chunk out. The chunks are base64 so
+	 * that they never hold a Ctrl-C: the board can still be interrupted
+	 * if this end goes away half way. The board answers '#' once it has
+	 * passed a chunk on, and only then is the next one sent.
+	 */
+	const size_t chunk_size = 3072;  /* 4096 characters of base64 */
+	const int timeout_ms = 5000;
+	const size_t total = bitstream.size();
+	const std::string code =
+		"import sys\n"
+		"from binascii import a2b_base64\n"
+		"left = " + std::to_string(total) + "\n"
+		"while left:\n"
+		"    n = min(left, " + std::to_string(chunk_size) + ")\n"
+		"    d = a2b_base64(sys.stdin.buffer.read((n + 2) // 3 * 4))\n"
+		"    if len(d) != n:\n"
+		"        raise ValueError('got %d bytes of %d' % (len(d), n))\n"
+		"    spi.write(d)\n"
+		"    left -= n\n"
+		"    print('#', end='')\n"
+		"\x04";
+
+	std::string raw;
+	if (serialWrite(reinterpret_cast<const uint8_t *>(code.data()), code.size()) < 0 ||
+	    !waitFor("OK", raw, timeout_ms))
+		throw std::runtime_error("the board did not start reading the bitstream");
+	raw.erase(0, raw.find("OK") + 2);
+
+	ProgressBar progress("Writing", total, 50, _verbose < 0);
+	for (size_t sent = 0; sent < total;) {
+		const size_t n = std::min(chunk_size, total - sent);
+		const std::string b64 = base64_encode(bitstream.data() + sent, n);
+		if (serialWrite(reinterpret_cast<const uint8_t *>(b64.data()), b64.size()) < 0)
+			throw std::runtime_error("write to the board failed at offset " +
+			                         std::to_string(sent));
+		if (!waitFor("", raw, timeout_ms))
+			throw std::runtime_error("no answer from the board at offset " +
+			                         std::to_string(sent));
+		if (raw[0] != '#') {
+			/* The program ended early: \x04<error>\x04> */
+			waitFor("\x04>", raw, timeout_ms);
+			raw.erase(std::remove(raw.begin(), raw.end(), '\x04'), raw.end());
+			if (!raw.empty() && raw.back() == '>')
+				raw.pop_back();
+			throw std::runtime_error("the board stopped at offset " +
+			                         std::to_string(sent) + ": " + raw);
+		}
+		raw.erase(0, 1);
+		sent += n;
+		progress.display(sent);
+	}
+	progress.done();
+
+	if (!waitFor("\x04>", raw, timeout_ms) || raw != "\x04\x04>")
+		throw std::runtime_error("the board did not finish reading the bitstream: " + raw);
+}
+
+void TTMicropython::interrupt()
+{
+	const uint8_t ctrl_c[] = {0x03, 0x03};
+	serialWrite(ctrl_c, 2);
+	sleep_ms(100);
+	drainSerial();
 }
 
 bool TTMicropython::finalizeSramProgramming()
 {
 	std::string code = R"(
-# Send >= 49 dummy clocks after bitstream (we send 100)
-mosi.value(0)
-for _ in range(100):
-    sck.value(1)
-    sck.value(0)
+# Send >= 49 dummy clocks after bitstream (we send 104)
+spi.write(bytes(13))
 # Release SS
 ss.value(1)
 # A few more clocks for good measure
-for _ in range(10):
-    sck.value(1)
-    sck.value(0)
+spi.write(bytes(2))
 print("DONE_OK")
 )";
 
@@ -616,39 +670,22 @@ void TTMicropython::program_sram()
 	if (!setupSramProgramming())
 		throw std::runtime_error("SRAM programming setup failed");
 
-	/* Stream bitstream in chunks.
-	 * If any chunk fails, we must still finalize (release SS, send
+	/* If the transfer fails, we must still finalize (release SS, send
 	 * dummy clocks) so the iCE40 isn't left in configuration mode.
 	 */
-	bool sram_ok = true;
 	std::string sram_err;
 	try {
-		const size_t chunk_size = 256;
-		size_t total = bitstream.size();
-		size_t sent = 0;
-
-		ProgressBar progress("Writing", total, 50, _verbose < 0);
-		while (sent < total) {
-			size_t n = std::min(chunk_size, total - sent);
-			if (!sendBitstreamChunk(bitstream.data() + sent, n)) {
-				sram_err = "Failed to send bitstream chunk at "
-				           "offset " + std::to_string(sent);
-				sram_ok = false;
-				break;
-			}
-			sent += n;
-			progress.display(sent);
-		}
-		progress.done();
+		streamBitstream(bitstream);
 	} catch (std::exception &e) {
+		std::cout << std::endl;  /* leave the progress bar's line */
 		sram_err = e.what();
-		sram_ok = false;
+		interrupt();
 	}
 
 	/* Always finalize: dummy clocks, release SS */
 	bool finalized = finalizeSramProgramming();
 
-	if (!sram_ok)
+	if (!sram_err.empty())
 		throw std::runtime_error(sram_err);
 	if (!finalized)
 		throw std::runtime_error("SRAM finalize failed: the trailing clocks "
