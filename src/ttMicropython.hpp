@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
@@ -42,6 +43,9 @@ class TTMicropython {
 	int serialWrite(const uint8_t *data, size_t len);
 	int serialRead(uint8_t *buf, size_t maxlen, int timeout_ms);
 	void drainSerial();
+	/* Append to raw until it holds what, or anything at all if what is empty */
+	bool waitFor(const std::string &what, std::string &raw, int timeout_ms);
+	void interrupt();        /* Ctrl-C: stop what the board runs */
 
 	/* MicroPython raw REPL protocol */
 	bool enterRawRepl();
@@ -55,7 +59,7 @@ class TTMicropython {
 
 	/* iCE40 SRAM programming via SPI */
 	bool setupSramProgramming();
-	bool sendBitstreamChunk(const uint8_t *data, size_t len);
+	void streamBitstream(const std::vector<uint8_t> &bitstream);
 	bool finalizeSramProgramming();
 
 #if defined(_WIN32) || defined(_WIN64)
