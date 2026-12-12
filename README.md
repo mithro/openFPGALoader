@@ -53,8 +53,10 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/tmpdir" ofl-build-trixie \
    a message that is true of its code. Keep one to three patches.
    A rebase without a conflict can still make a patch wrong: read what upstream added
    (`git log -p <old base>..upstream/master -- <files the patch touches>`). Known cases:
-   - `flash-info` promises one spelling per manufacturer. This must print nothing:
-     `git grep -nE '"(spansion|micron|PUYA)"' feature/flash-info -- src/spiFlashdb.hpp`
+   - `flash-info` promises one spelling per manufacturer. Both of these must print nothing (the second also finds
+     a manufacturer whose only entry has the old spelling):
+     `git show feature/flash-info:src/spiFlashdb.hpp | grep -oE 'manufacturer = "[^"]+"' | sort -u | sort -f | uniq -Di`
+     `git grep -nE '"(spansion|micron|microchip|PUYA)"' feature/flash-info -- src/spiFlashdb.hpp`
    - the SRAM-only loads (`tt-fpga`, `ice40-spi-sram`) refuse options that do not apply to them: add each new
      upstream flash option to their refusals in `src/main.cpp`.
 2. Build every patch: `uv run --no-project $S/build_range.py upstream/master feature/<name>` (add
