@@ -51,6 +51,12 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/tmpdir" ofl-build-trixie \
 1. `git fetch upstream`. For each feature, in its own worktree:
    `git rebase upstream/master` on `feature/<name>`. Resolve conflicts so each patch stays one logical change with
    a message that is true of its code. Keep one to three patches.
+   A rebase without a conflict can still make a patch wrong: read what upstream added
+   (`git log -p <old base>..upstream/master -- <files the patch touches>`). Known cases:
+   - `flash-info` promises one spelling per manufacturer. This must print nothing:
+     `git grep -nE '"(spansion|micron|PUYA)"' feature/flash-info -- src/spiFlashdb.hpp`
+   - the SRAM-only loads (`tt-fpga`, `ice40-spi-sram`) refuse options that do not apply to them: add each new
+     upstream flash option to their refusals in `src/main.cpp`.
 2. Build every patch: `uv run --no-project $S/build_range.py upstream/master feature/<name>` (add
    `--rp1 rp1prefix` for `rp1pio-cable`). Every line must say OK.
 3. Rebuild `fpgas-online/master` in a detached worktree:
