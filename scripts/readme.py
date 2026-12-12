@@ -1,6 +1,6 @@
 """Put the feature table at the top of README.md (run in the integration worktree).
 
-usage: readme.py master|v1.1.1
+usage: readme.py master|v1.2.0
 """
 import pathlib, sys
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
@@ -12,18 +12,18 @@ if kind == "master":
     base_link = "https://github.com/trabucayre/openFPGALoader/tree/master"
     col = "Feature branch (on upstream `master`)"
     branch = lambda n: f"feature/{n}"
-    other = f"The same features on the latest release, v1.1.1: [`fpgas-online/v1.1.1`]({REPO}/tree/fpgas-online/v1.1.1)."
+    other = f"The same features on the latest release, v1.2.0: [`fpgas-online/v1.2.0`]({REPO}/tree/fpgas-online/v1.2.0)."
 else:
-    title = "the v1.1.1 release"
-    base_link = "https://github.com/trabucayre/openFPGALoader/tree/v1.1.1"
-    col = "Backport branch (on v1.1.1)"
-    branch = lambda n: f"backport/v1.1.1/{n}"
+    title = "the v1.2.0 release"
+    base_link = "https://github.com/trabucayre/openFPGALoader/tree/v1.2.0"
+    col = "Backport branch (on v1.2.0)"
+    branch = lambda n: f"backport/v1.2.0/{n}"
     other = f"The same features on upstream `master`: [`fpgas-online/master`]({REPO}/tree/fpgas-online/master)."
 
 rows = []
 for name, adds, what in FEATURES:
     b = branch(name)
-    f, k = f"feature/{name}", f"backport/v1.1.1/{name}"
+    f, k = f"feature/{name}", f"backport/v1.2.0/{name}"
     rows.append(f"| {name} | {adds} | {what} | [`{f}`]({REPO}/tree/{f}) | [`{k}`]({REPO}/tree/{k}) |")
 head = f"""<!-- fpgas.online feature table: generated, do not edit by hand -->
 # openFPGALoader with fpgas.online features
@@ -33,7 +33,7 @@ Each feature is its own branch of one to three patches, kept rebased on upstream
 and written to be suitable for upstream; each also has a backport on the latest release.
 {other}
 
-| Feature | Adds | What it does | On upstream `master` | On v1.1.1 |
+| Feature | Adds | What it does | On upstream `master` | On v1.2.0 |
 |---|---|---|---|---|
 """ + "\n".join(rows) + "\n<!-- end of fpgas.online feature table -->\n\n"
 p = pathlib.Path("README.md")
